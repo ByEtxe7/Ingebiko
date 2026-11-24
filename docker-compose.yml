@@ -1,0 +1,68 @@
+services:
+  influxdb2:
+    image: influxdb:2.7
+    container_name: ideko-influxdb2
+    restart: unless-stopped
+    ports:
+      - "8086:8086"
+    environment:
+      - DOCKER_INFLUXDB_INIT_MODE=setup
+      - DOCKER_INFLUXDB_INIT_USERNAME=admin
+      - DOCKER_INFLUXDB_INIT_PASSWORD=ideko2026admin
+      - DOCKER_INFLUXDB_INIT_ORG=ideko-ehu
+      - DOCKER_INFLUXDB_INIT_BUCKET=motor_monitoring
+      - DOCKER_INFLUXDB_INIT_ADMIN_TOKEN=ideko-super-secret-token-2026
+    volumes:
+      - influxdb2-data:/var/lib/influxdb2
+      - influxdb2-config:/etc/influxdb2
+    healthcheck:
+      test: ["CMD", "influx", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - ideko-net
+
+  api:
+    build: ./api
+    container_name: ideko-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    environment:
+      - INFLUXDB_URL=http://influxdb2:8086
+      - INFLUXDB_TOKEN=ideko-super-secret-token-2026
+      - INFLUXDB_ORG=ideko-ehu
+      - INFLUXDB_BUCKET=motor_monitoring
+    depends_on:
+      influxdb2:
+        condition: service_healthy
+    networks:
+      - ideko-net
+
+  grafana:
+    image: grafana/grafana-oss:latest
+    container_name: ideko-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_USER=admin
+      - GF_SECURITY_ADMIN_PASSWORD=ideko2026admin
+      - GF_DASHBOARDS_MIN_REFRESH_INTERVAL=1s
+    volumes:
+      - grafana-data:/var/lib/grafana
+    depends_on:
+      influxdb2:
+        condition: service_healthy
+    networks:
+      - ideko-net
+
+volumes:
+  influxdb2-data:
+  influxdb2-config:
+  grafana-data:
+
+networks:
+  ideko-net:
+    driver: bridge

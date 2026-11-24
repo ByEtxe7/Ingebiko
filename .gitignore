@@ -1,0 +1,17 @@
+# Archivos temporales de Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Secretos y variables locales
+.env
+
+# Imágenes Docker exportadas y datos locales
+*.tar
+influxdb-data/
+grafana-data/
+
+# Archivos del sistema operativo
+.DS_Store
+Thumbs.db
