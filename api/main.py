@@ -19,12 +19,17 @@ write_api = client.write_api(write_options=SYNCHRONOUS)
 query_api = client.query_api()
 
 
+class FFTPoint(BaseModel):
+    freq: float = Field(..., ge=0.0, description="Frequency bin (Hz)")
+    amp: float = Field(..., ge=0.0, description="Amplitude at frequency bin")
+
+
 class MotorIndicator(BaseModel):
     motor_id: str = Field(default="motor_01", min_length=1, max_length=50)
+    main_peak_frecuency_x: float = Field(..., ge=0.0, description="Main peak frequency X (Hz)")
+    severity_x: float = Field(..., ge=0.0, description="Calculated FFT vibration severity X")
     temperature: float = Field(..., ge=-40.0, le=200.0, description="Motor temperature (°C)")
-    vibration_severity: float = Field(..., ge=0.0, description="Calculated FFT vibration severity")
-    peak_freq: float = Field(..., ge=0.0, le=500.0, description="Main peak frequency (Hz)")
-    peak_amp: float = Field(..., ge=0.0, description="Main peak amplitude")
+    fft_x: list[FFTPoint] = Field(default_factory=list, description="FFT spectrum points (freq, amp)")
     timestamp: Optional[datetime] = Field(default=None, description="ISO 8601 time mark")
 
 
@@ -37,17 +42,30 @@ def health_check():
 def ingest_measurement(data: MotorIndicator):
     ts = data.timestamp or datetime.now(timezone.utc)
     try:
-        point = (
-            Point("motor_status")
-            .tag("motor_id", data.motor_id)
+        points = [
+            Point("Ideko")
+            .tag("Motorra", data.motor_id)
+            .field("main_peak_frecuency_x", float(data.main_peak_frecuency_x))
+            .field("severity_x", float(data.severity_x))
             .field("temperature", float(data.temperature))
-            .field("vibration_severity", float(data.vibration_severity))
-            .field("peak_freq", float(data.peak_freq))
-            .field("peak_amp", float(data.peak_amp))
             .time(ts, WritePrecision.MS)
-        )
-        write_api.write(bucket=INFLUXDB_BUCKET, org=INFLUXDB_ORG, record=point)
-        return {"status": "stored", "timestamp": ts.isoformat()}
+        ]
+
+        for bin_fft in data.fft_x:
+            points.append(
+                Point("Ideko_fft_x")
+                .tag("Motorra", data.motor_id)
+                .tag("freq_hz", f"{bin_fft.freq:.2f}")
+                .field("amp", float(bin_fft.amp))
+                .time(ts, WritePrecision.MS)
+            )
+
+        write_api.write(bucket=INFLUXDB_BUCKET, org=INFLUXDB_ORG, record=points)
+        return {
+            "status": "stored",
+            "timestamp": ts.isoformat(),
+            "fft_bins_stored": len(data.fft_x),
+        }
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"InfluxDB write error: {exc}")
 
@@ -57,7 +75,7 @@ def read_measurements(minutes: int = Query(default=15, ge=1, le=10080)):
     flux_query = f"""
     from(bucket: "{INFLUXDB_BUCKET}")
       |> range(start: -{minutes}m)
-      |> filter(fn: (r) => r._measurement == "motor_status")
+      |> filter(fn: (r) => r._measurement == "Ideko")
       |> pivot(rowKey:["_time"], columnKey: ["_field"], valueColumn: "_value")
       |> sort(columns: ["_time"], desc: true)
     """
@@ -68,11 +86,10 @@ def read_measurements(minutes: int = Query(default=15, ge=1, le=10080)):
             for record in table.records:
                 results.append({
                     "time_mark": record.get_time().isoformat(),
-                    "motor_id": record.values.get("motor_id"),
+                    "motor_id": record.values.get("Motorra"),
+                    "main_peak_frecuency_x": record.values.get("main_peak_frecuency_x"),
+                    "severity_x": record.values.get("severity_x"),
                     "temperature": record.values.get("temperature"),
-                    "vibration_severity": record.values.get("vibration_severity"),
-                    "peak_freq": record.values.get("peak_freq"),
-                    "peak_amp": record.values.get("peak_amp"),
                 })
         return {"count": len(results), "data": results}
     except Exception as exc:
