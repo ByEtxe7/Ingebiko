@@ -23,16 +23,18 @@ MOTOR_ID = "motor_01"
 # ==========================================
 spi = spidev.SpiDev()
 spi.open(0, 0)
-spi.max_speed_hz = 1000000
+spi.max_speed_hz = 2000000
 spi.mode = 0b11
 
+REG_BW_RATE = 0x2C
 REG_POWER_CTL = 0x2D
 REG_DATAX0 = 0x32
 SPI_READ = 0x80
 SPI_MULTI_BYTE = 0x40
 
-# Parámetros de muestreo FFT
-# Nota: Con SAMPLE_RATE = 200 y N_SAMPLES = 256, cada bloque tarda ~1.28 s
+# Parámetros de muestreo FFT:
+# SAMPLE_RATE = 200 Hz -> Rango 0 - 100 Hz
+# N_SAMPLES = 256 -> Paso de ~1.28 segundos (129 bins, resolución 0.78 Hz)
 SAMPLE_RATE = 200
 N_SAMPLES = 256
 DT = 1.0 / SAMPLE_RATE
@@ -40,9 +42,16 @@ DT = 1.0 / SAMPLE_RATE
 # Factor de escala ADXL345 por defecto (±2g, 10-bit -> ~3.9 mg/LSB -> m/s²)
 LSB_TO_MS2 = 0.0039 * 9.80665
 
+# Límite inferior ISO (10 Hz) para evitar división cercana a cero al integrar a velocidad
+MIN_FREQ_ISO_HZ = 10.0
+
+# Noise Power Bandwidth (ENBW) de la ventana Hanning para cálculo RMS exacto
+HANNING_ENBW = 1.5
+
 
 def init_adxl345():
-    spi.xfer2([REG_POWER_CTL, 0x08])
+    spi.xfer2([REG_BW_RATE, 0x0B])    # 200 Hz de tasa interna y filtro anti-aliasing
+    spi.xfer2([REG_POWER_CTL, 0x08])  # Modo medición
 
 
 def read_adxl345():
@@ -82,52 +91,69 @@ def read_temperature() -> float:
 
 
 # ==========================================
-# 4. CAPTURA DE VIBRACIÓN, FFT Y SEVERIDAD
+# 4. CAPTURA 3D (X, Y, Z), FFT EN VELOCIDAD (mm/s RMS) Y SEVERIDAD
 # ==========================================
 def read_vibration_metrics() -> tuple[float, float, list[dict]]:
-    muestras = []
+    muestras_x = []
+    muestras_y = []
+    muestras_z = []
     next_sample_time = time.monotonic()
 
-    while len(muestras) < N_SAMPLES:
+    while len(muestras_x) < N_SAMPLES:
         ejes = read_adxl345()
         if ejes:
-            # Usamos el eje Z (cambia a 'x' si montaste el sensor en el eje X)
             x, y, z = ejes
-            muestras.append(z * LSB_TO_MS2)
+            muestras_x.append(x * LSB_TO_MS2)
+            muestras_y.append(y * LSB_TO_MS2)
+            muestras_z.append(z * LSB_TO_MS2)
 
         next_sample_time += DT
         sleep_time = next_sample_time - time.monotonic()
         if sleep_time > 0:
             time.sleep(sleep_time)
 
-    arr = np.array(muestras, dtype=float)
-    arr = arr - np.mean(arr)  # Quitar componente DC (gravedad)
+    # 1. Eliminar componente DC (gravedad) en cada eje por separado
+    arr_x = np.array(muestras_x, dtype=float)
+    arr_y = np.array(muestras_y, dtype=float)
+    arr_z = np.array(muestras_z, dtype=float)
 
-    # Ventana Hanning y FFT
+    arr_x -= np.mean(arr_x)
+    arr_y -= np.mean(arr_y)
+    arr_z -= np.mean(arr_z)
+
+    # 2. Aplicar ventana Hanning y factor de corrección para amplitud pico (m/s²)
     ventana = np.hanning(N_SAMPLES)
-    yf = np.fft.rfft(arr * ventana)
-    xf = np.fft.rfftfreq(N_SAMPLES, DT)
-    # Compensación de amplitud de ventana Hanning (* 2)
-    amplitudes = (4.0 / N_SAMPLES) * np.abs(yf)
+    factor_pico = 2.0 / np.sum(ventana)
 
-    # Ignoramos el bin 0 Hz para buscar el pico principal real
-    idx_pico = int(np.argmax(amplitudes[1:]) + 1)
+    fft_x = np.abs(np.fft.rfft(arr_x * ventana)) * factor_pico
+    fft_y = np.abs(np.fft.rfft(arr_y * ventana)) * factor_pico
+    fft_z = np.abs(np.fft.rfft(arr_z * ventana)) * factor_pico
+
+    # 3. Magnitud espacial resultante 3D de aceleración pico (m/s²)
+    acc_pico_3d = np.sqrt(fft_x**2 + fft_y**2 + fft_z**2)
+    xf = np.fft.rfftfreq(N_SAMPLES, DT)
+
+    # 4. Integración en frecuencia: Aceleración pico (m/s²) -> Velocidad RMS (mm/s)
+    vel_rms_3d = np.zeros_like(acc_pico_3d)
+    mascara_iso = xf >= MIN_FREQ_ISO_HZ
+    vel_rms_3d[mascara_iso] = (
+        acc_pico_3d[mascara_iso] / (2.0 * np.pi * xf[mascara_iso] * np.sqrt(2.0))
+    ) * 1000.0
+
+    # 5. Buscar la frecuencia del pico dominante en el espectro de velocidad
+    idx_pico = int(np.argmax(vel_rms_3d))
     main_peak_freq = round(float(xf[idx_pico]), 2)
 
-    # Severidad de vibración (velocidad RMS en mm/s integrada desde FFT, banda >= 10 Hz)
-    vel_sq_sum = 0.0
-    fft_list = []
-    for f, a in zip(xf, amplitudes):
-        f_val = round(float(f), 2)
-        a_val = round(float(a), 4)
-        fft_list.append({"freq": f_val, "amp": a_val})
+    # 6. Severidad global ISO (mm/s RMS) corregida con el ENBW de Hanning (1.5)
+    vel_sq_sum = float(np.sum(vel_rms_3d[mascara_iso] ** 2))
+    severity = round(math.sqrt(vel_sq_sum / HANNING_ENBW), 3)
 
-        if f >= 10.0:
-            # v_pico = a_pico / (2 * pi * f); v_rms = v_pico / sqrt(2) -> en mm/s (* 1000)
-            v_rms_mms = (a / (2.0 * math.pi * f * math.sqrt(2.0))) * 1000.0
-            vel_sq_sum += v_rms_mms ** 2
+    # 7. Construir lista de puntos (0 a 100 Hz, amp en mm/s RMS) para la API
+    fft_list = [
+        {"freq": round(float(f), 2), "amp": round(float(v), 4)}
+        for f, v in zip(xf, vel_rms_3d)
+    ]
 
-    severity = round(math.sqrt(vel_sq_sum), 3)
     return main_peak_freq, severity, fft_list
 
 
@@ -136,7 +162,7 @@ def read_vibration_metrics() -> tuple[float, float, list[dict]]:
 # ==========================================
 def main():
     init_adxl345()
-    print(f"Iniciando lectura real de '{MOTOR_ID}' hacia {API_URL}...")
+    print(f"Iniciando lectura 3D (0-100 Hz, paso ~1.28 s) de '{MOTOR_ID}' hacia {API_URL}...")
     print("Pulsa Ctrl+C para detener.\n")
 
     try:
@@ -165,8 +191,8 @@ def main():
                 with urllib.request.urlopen(req, timeout=3) as resp:
                     if resp.status == 201:
                         print(
-                            f"OK -> Temp: {temp} °C | Sev: {severity} mm/s | "
-                            f"Pico: {peak_freq} Hz | Bins FFT: {len(fft_data)}"
+                            f"OK -> Temp: {temp} °C | Sev 3D: {severity} mm/s | "
+                            f"Pico Vel: {peak_freq} Hz | Bins FFT: {len(fft_data)}"
                         )
             except urllib.error.URLError as err:
                 print(f"Error de conexión con la API: {err}")
