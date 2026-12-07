@@ -40,6 +40,21 @@ services:
     networks:
       - ideko-net
 
+  sensor:
+    build: ./sensor
+    container_name: ideko-sensor
+    restart: unless-stopped
+    devices:
+      - "/dev/spidev0.0:/dev/spidev0.0"
+      - "/dev/i2c-1:/dev/i2c-1"
+      - "/dev/gpiochip0:/dev/gpiochip0"
+    environment:
+      - API_URL=http://ideko-api:8000/api/v1/measurements
+    depends_on:
+      - api
+    networks:
+      - ideko-net
+
   grafana:
     image: grafana/grafana-oss:latest
     container_name: ideko-grafana
@@ -63,15 +78,15 @@ services:
     networks:
       - ideko-net
 
-  tunnel:
+  cloudflared:
     image: cloudflare/cloudflared:latest
     container_name: ideko-cloudflared
     restart: unless-stopped
-    command: tunnel --url http://grafana:3000
+    command: tunnel --no-autoupdate --config /home/nonroot/.cloudflared/config.yml run
+    volumes:
+      - ./cloudflared:/home/nonroot/.cloudflared:ro
     depends_on:
       - grafana
-    profiles:
-      - tunnel
     networks:
       - ideko-net
 

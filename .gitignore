@@ -15,3 +15,6 @@ grafana-data/
 # Archivos del sistema operativo
 .DS_Store
 Thumbs.db
+# Credenciales privadas de Cloudflare Tunnel
+cloudflared/cert.pem
+cloudflared/credentials.json

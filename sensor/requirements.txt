@@ -1,0 +1,4 @@
+numpy
+spidev
+adafruit-circuitpython-ads1x15
+adafruit-extended-bus

@@ -27,6 +27,7 @@ spi.max_speed_hz = 2000000
 spi.mode = 0b11
 
 REG_BW_RATE = 0x2C
+REG_DATA_FORMAT = 0x31
 REG_POWER_CTL = 0x2D
 REG_DATAX0 = 0x32
 SPI_READ = 0x80
@@ -39,7 +40,7 @@ SAMPLE_RATE = 200
 N_SAMPLES = 256
 DT = 1.0 / SAMPLE_RATE
 
-# Factor de escala ADXL345 por defecto (±2g, 10-bit -> ~3.9 mg/LSB -> m/s²)
+# Factor de escala ADXL345 (FULL_RES -> ~3.9 mg/LSB -> m/s²)
 LSB_TO_MS2 = 0.0039 * 9.80665
 
 # Límite inferior ISO (10 Hz) para evitar división cercana a cero al integrar a velocidad
@@ -50,8 +51,9 @@ HANNING_ENBW = 1.5
 
 
 def init_adxl345():
-    spi.xfer2([REG_BW_RATE, 0x0B])    # 200 Hz de tasa interna y filtro anti-aliasing
-    spi.xfer2([REG_POWER_CTL, 0x08])  # Modo medición
+    spi.xfer2([REG_BW_RATE, 0x0A])      # Filtro paso bajo a 50 Hz (evita aliasing a 200 Hz)
+    spi.xfer2([REG_DATA_FORMAT, 0x09])  # FULL_RES (3.9 mg/LSB) + rango ±4g
+    spi.xfer2([REG_POWER_CTL, 0x08])    # Modo medición
 
 
 def read_adxl345():
@@ -97,7 +99,8 @@ def read_vibration_metrics() -> tuple[float, float, list[dict]]:
     muestras_x = []
     muestras_y = []
     muestras_z = []
-    next_sample_time = time.monotonic()
+    t_inicio = time.monotonic()          # <--- 1. ARRANCAMOS EL CRONÓMETRO
+    next_sample_time = t_inicio
 
     while len(muestras_x) < N_SAMPLES:
         ejes = read_adxl345()
@@ -111,6 +114,9 @@ def read_vibration_metrics() -> tuple[float, float, list[dict]]:
         sleep_time = next_sample_time - time.monotonic()
         if sleep_time > 0:
             time.sleep(sleep_time)
+
+    dt_real = (time.monotonic() - t_inicio) / N_SAMPLES  # <--- 2. CALCULAMOS EL TIEMPO REAL POR MUESTRA
+    print(f"Frecuencia real de muestreo: {1.0 / dt_real:.2f} Hz")
 
     # 1. Eliminar componente DC (gravedad) en cada eje por separado
     arr_x = np.array(muestras_x, dtype=float)
@@ -131,13 +137,18 @@ def read_vibration_metrics() -> tuple[float, float, list[dict]]:
 
     # 3. Magnitud espacial resultante 3D de aceleración pico (m/s²)
     acc_pico_3d = np.sqrt(fft_x**2 + fft_y**2 + fft_z**2)
-    xf = np.fft.rfftfreq(N_SAMPLES, DT)
+    xf = np.fft.rfftfreq(N_SAMPLES, dt_real)             # <--- 3. USAMOS dt_real EN LUGAR DE DT
 
     # 4. Integración en frecuencia: Aceleración pico (m/s²) -> Velocidad RMS (mm/s)
     vel_rms_3d = np.zeros_like(acc_pico_3d)
+    vel_rms_x = np.zeros_like(fft_x)
     mascara_iso = xf >= MIN_FREQ_ISO_HZ
+
     vel_rms_3d[mascara_iso] = (
         acc_pico_3d[mascara_iso] / (2.0 * np.pi * xf[mascara_iso] * np.sqrt(2.0))
+    ) * 1000.0
+    vel_rms_x[mascara_iso] = (
+    fft_x[mascara_iso] / (2.0 * np.pi * xf[mascara_iso] * np.sqrt(2.0))
     ) * 1000.0
 
     # 5. Buscar la frecuencia del pico dominante en el espectro de velocidad

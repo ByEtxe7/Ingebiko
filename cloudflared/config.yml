@@ -1,0 +1,7 @@
+tunnel: ingebiko
+credentials-file: /home/nonroot/.cloudflared/credentials.json
+
+ingress:
+  - hostname: grafana.ingebiko.dpdns.org
+    service: http://grafana:3000
+  - service: http_status:404
